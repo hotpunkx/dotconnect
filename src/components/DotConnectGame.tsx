@@ -3,6 +3,8 @@ import { motion } from 'motion/react';
 import { useWallet } from '../context/WalletContext';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { ethers } from 'ethers';
+import { createBaseAccountSDK, base } from '@base-org/account';
+import { numberToHex, encodeFunctionData } from 'viem';
 
 type Difficulty = 'Easy' | 'Medium' | 'Hard';
 type Phase = 'map' | 'playing' | 'result';
@@ -73,7 +75,7 @@ function generateDots(count: number, areaSize: number): Dot[] {
 }
 
 export function DotConnectGame() {
-  const { isConnected, address, isSandbox, isBaseMainnet, switchToBaseMainnet, connect } = useWallet();
+  const { isConnected, address, isSandbox, isBaseMainnet, switchToBaseMainnet, connect, chainId } = useWallet();
   const [history, setHistory] = useLocalStorage<any[]>('gameHistory', []);
   const [levelsProgress, setLevelsProgress] = useLocalStorage<Record<Difficulty, number>>('dotConnectLevels', { Easy: 1, Medium: 1, Hard: 1 });
   const [selectedToolId, setSelectedToolId] = useLocalStorage<string>('dotConnectTool', 'pencil');
@@ -357,18 +359,79 @@ export function DotConnectGame() {
         const randomHash = '0x' + Array.from({length: 64}, () => Math.floor(Math.random()*16).toString(16)).join('');
         finishMint(randomHash, metadataURI);
       } else {
-        // Real Web3 Contract Execution
-        const provider = new ethers.BrowserProvider(eth);
-        const signer = await provider.getSigner();
-        const contract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+        const paymasterServiceUrl = import.meta.env.VITE_PAYMASTER_URL;
 
-        const tx = await contract.mintNFT(address, metadataURI);
-        
-        setMintState('confirming');
-        setMintStatusText('Awaiting Base Mainnet block confirmation...');
-        
-        const receipt = await tx.wait();
-        finishMint(tx.hash || (receipt ? receipt.hash : ''), metadataURI);
+        if (paymasterServiceUrl) {
+          // Send transaction gaslessly using Base Account SDK and wallet_sendCalls
+          setMintStatusText('Initiating gasless mint on Base...');
+          
+          const isSepolia = chainId === '0x14a34' || chainId === '84532';
+          const targetChainId = isSepolia ? base.constants.CHAIN_IDS.baseSepolia : base.constants.CHAIN_IDS.base;
+          
+          const sdk = createBaseAccountSDK({
+            appName: 'DotConnect',
+            appChainIds: [targetChainId],
+          });
+          const baseProvider = sdk.getProvider();
+
+          const calls = [
+            {
+              to: CONTRACT_ADDRESS,
+              value: '0x0',
+              data: encodeFunctionData({
+                abi: [
+                  {
+                    name: 'mintNFT',
+                    type: 'function',
+                    stateMutability: 'nonpayable',
+                    inputs: [
+                      { name: 'recipient', type: 'address' },
+                      { name: 'tokenURI', type: 'string' }
+                    ],
+                    outputs: [{ name: '', type: 'uint256' }]
+                  }
+                ],
+                functionName: 'mintNFT',
+                args: [address, metadataURI]
+              })
+            }
+          ];
+
+          const result = await baseProvider.request({
+            method: 'wallet_sendCalls',
+            params: [{
+              version: '1.0',
+              chainId: numberToHex(targetChainId),
+              from: address,
+              calls: calls,
+              capabilities: {
+                paymasterService: {
+                  url: paymasterServiceUrl
+                }
+              }
+            }]
+          });
+
+          setMintState('confirming');
+          setMintStatusText('Awaiting Base block confirmation...');
+          console.log('Sponsored transaction result:', result);
+          const txHash = typeof result === 'string' ? result : (result as any)?.callsId || (result as any)?.transactionHash || result;
+          await new Promise(r => setTimeout(r, 2000));
+          finishMint(txHash, metadataURI);
+        } else {
+          // Real Web3 Contract Execution
+          const provider = new ethers.BrowserProvider(eth);
+          const signer = await provider.getSigner();
+          const contract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+
+          const tx = await contract.mintNFT(address, metadataURI);
+          
+          setMintState('confirming');
+          setMintStatusText('Awaiting Base Mainnet block confirmation...');
+          
+          const receipt = await tx.wait();
+          finishMint(tx.hash || (receipt ? receipt.hash : ''), metadataURI);
+        }
       }
 
     } catch (err: any) {
